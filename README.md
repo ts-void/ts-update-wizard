@@ -24,8 +24,8 @@ A simple terminal UI (TUI) written in Go to guide you step-by-step through contr
 
 1. Clone this repository:
 ```bash
-git clone git@github.com:ts-void/void-package-update-helper.git
-cd void-package-update-helper
+git clone git@github.com:ts-void/ts-update-wizard.git
+cd ts-update-wizard
 ```
 
 2. Run directly
