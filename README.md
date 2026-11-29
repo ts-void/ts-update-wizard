@@ -35,8 +35,8 @@ go run main.go <package-name>
 
 3. (Optional) Build and install binary
 ```
-go build -o void-package-update-helper main.go
-./void-package-update-helper zsh-completions
+go build -o ts-update-wizard main.go
+./ts-update-wizard
 ```
 
 ## Controls
