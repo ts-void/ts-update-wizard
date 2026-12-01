@@ -18,6 +18,9 @@ type Step struct {
 	Title   string `json:"title"`
 	Command string `json:"command"`
 	Done    bool   `json:"-"`
+	Marked  bool   `json:"-"`
+	Running bool   `json:"-"`
+	Failed  bool   `json:"-"`
 }
 
 // Config structure for config.json (including git_username, editor and tasks)
@@ -147,10 +150,9 @@ type model struct {
 	updateStatus   string
 	steps          []Step
 	cursor         int
-	outputLog      string
-	running        bool
+	logs           map[int]string
 	message        string
-	activeChan     chan tea.Msg
+	events         chan tea.Msg
 	width          int
 	height         int
 }
@@ -167,14 +169,22 @@ var (
 	statusBoxStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 2).BorderForeground(lipgloss.Color("214"))
 )
 
-type outputLineMsg string
+type outputLineMsg struct {
+	idx  int
+	line string
+}
 type updateCheckFinishedMsg struct {
 	output string
 	err    error
 }
 type execFinishedMsg struct {
+	idx int
 	err error
 }
+
+// chanMsg wraps messages coming from background goroutines,
+// so only those re-arm the channel listener.
+type chanMsg struct{ inner tea.Msg }
 
 // Load config file and parse tasks with variable substitution
 func loadConfig(pkgName string) Config {
@@ -282,6 +292,8 @@ func initialModel(pkgName string) model {
 		currentVersion: detectedVersion,
 		updateStatus:   "Checking...",
 		steps:          cfg.Tasks,
+		logs:           make(map[int]string),
+		events:         make(chan tea.Msg, 256),
 		width:          80,
 		message:        progressLoadMessage(progressErr),
 	}
@@ -310,11 +322,60 @@ func checkUpdatesCmd(cfg Config, pkgName string) tea.Cmd {
 }
 
 func (m model) Init() tea.Cmd {
-	return checkUpdatesCmd(m.config, m.pkgName)
+	return tea.Batch(
+		checkUpdatesCmd(m.config, m.pkgName),
+		waitForEvent(m.events),
+	)
 }
 
-// Background worker that executes command and pushes lines into buffered channel
-func runCommandAndStream(command string, ch chan tea.Msg) {
+// isInteractive reports whether a command needs direct terminal access
+// (editors, xi installs, sudo) and therefore cannot run in the background.
+func isInteractive(cmdStr string) bool {
+	for _, s := range []string{"nano", "hx", "vim", "vi", "micro", "emacs", "xi ", "sudo", "xbps-install "} {
+		if strings.Contains(cmdStr, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *model) startBackground(idx int) {
+	m.steps[idx].Running = true
+	m.steps[idx].Failed = false
+	m.logs[idx] = ""
+	go runCommandAndStream(idx, m.steps[idx].Command, m.events)
+}
+
+func (m *model) handleTaskMsg(msg tea.Msg) {
+	switch msg := msg.(type) {
+	case outputLineMsg:
+		log := m.logs[msg.idx] + msg.line
+		lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
+		if len(lines) > 12 {
+			lines = lines[len(lines)-12:]
+		}
+		m.logs[msg.idx] = strings.Join(lines, "\n") + "\n"
+
+	case execFinishedMsg:
+		step := &m.steps[msg.idx]
+		step.Running = false
+		if msg.err != nil {
+			step.Failed = true
+			m.message = fmt.Sprintf("%s failed: %v", step.Title, msg.err)
+			return
+		}
+		step.Done = true
+		m.message = fmt.Sprintf("%s finished successfully", step.Title)
+		if err := saveProgress(m.pkgName, m.steps); err != nil {
+			m.message = fmt.Sprintf("%s succeeded, but progress could not be saved: %v", step.Title, err)
+		}
+		m.currentVersion = parseTemplateVersion(m.config, m.pkgName)
+	}
+}
+
+// Background worker: runs the command and pushes output lines and the
+// final result into the shared event channel.
+func runCommandAndStream(idx int, command string, ch chan<- tea.Msg) {
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
 
@@ -324,38 +385,32 @@ func runCommandAndStream(command string, ch chan tea.Msg) {
 
 	if err := cmd.Start(); err != nil {
 		w.Close()
-		ch <- execFinishedMsg{err: err}
-		close(ch)
+		ch <- chanMsg{execFinishedMsg{idx: idx, err: err}}
 		return
 	}
 
+	waitErr := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
 		w.Close()
-		ch <- execFinishedMsg{err: err}
+		waitErr <- err
 	}()
 
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-		ch <- outputLineMsg(scanner.Text() + "\n")
+		ch <- chanMsg{outputLineMsg{idx: idx, line: scanner.Text() + "\n"}}
 	}
-
 	if scanErr := scanner.Err(); scanErr != nil {
-		ch <- outputLineMsg(fmt.Sprintf("[Scanner Error: %v]\n", scanErr))
+		ch <- chanMsg{outputLineMsg{idx: idx, line: fmt.Sprintf("[Scanner Error: %v]\n", scanErr)}}
+		_, _ = io.Copy(io.Discard, r) // keep draining so Wait() cannot block
 	}
 
-	close(ch)
+	ch <- chanMsg{execFinishedMsg{idx: idx, err: <-waitErr}}
 }
 
-// Continuously polls the channel for new lines without blocking the TUI event loop
-func waitForData(ch chan tea.Msg) tea.Cmd {
-	return func() tea.Msg {
-		msg, ok := <-ch
-		if !ok {
-			return nil
-		}
-		return msg
-	}
+// Waits for the next event from any background task without blocking the TUI loop
+func waitForEvent(ch <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg { return <-ch }
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -375,10 +430,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case chanMsg:
+		m.handleTaskMsg(msg.inner)
+		return m, waitForEvent(m.events)
+
+	case execFinishedMsg: // from tea.ExecProcess (interactive tasks)
+		m.handleTaskMsg(msg)
+		return m, nil
+
 	case tea.KeyMsg:
-		if m.running {
-			return m, nil
-		}
 		m.message = ""
 		switch msg.String() {
 		case "ctrl+c", "q":
@@ -398,12 +458,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.message = "Progress saved"
 			}
+		case "m":
+			m.steps[m.cursor].Marked = !m.steps[m.cursor].Marked
+		case "M":
+			for i := range m.steps {
+				m.steps[i].Marked = false
+			}
+			m.message = "Marks cleared"
 		case "c":
 			if err := clearPackageProgress(m.pkgName); err != nil {
 				m.message = fmt.Sprintf("Could not clear package progress: %v", err)
 			} else {
 				for i := range m.steps {
 					m.steps[i].Done = false
+					m.steps[i].Failed = false
 				}
 				m.message = fmt.Sprintf("Progress for %s cleared", m.pkgName)
 			}
@@ -413,59 +481,48 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				for i := range m.steps {
 					m.steps[i].Done = false
+					m.steps[i].Failed = false
 				}
 				m.message = "All saved package progress cleared"
 			}
 		case "r":
-			cmdStr := m.steps[m.cursor].Command
-
-			// Prüfen, ob der Befehl interaktiv sein muss (Editor, xi-Installationen oder sudo)
-			isInteractive := strings.Contains(cmdStr, "nano") || strings.Contains(cmdStr, "hx") ||
-				strings.Contains(cmdStr, "vim") || strings.Contains(cmdStr, "vi") ||
-				strings.Contains(cmdStr, "micro") || strings.Contains(cmdStr, "emacs") ||
-				strings.Contains(cmdStr, "xi ") || strings.Contains(cmdStr, "sudo") ||
-				strings.Contains(cmdStr, "xbps-install ") || strings.Contains(cmdStr, "sudo")
-
-			if isInteractive {
-				// Terminal-Kontrolle kurz abgeben, damit sudo/xi Passwörter sauber abfragen kann
-				c := exec.Command("bash", "-c", cmdStr)
+			idx := m.cursor
+			if m.steps[idx].Running {
+				m.message = "Task is already running"
+				return m, nil
+			}
+			if isInteractive(m.steps[idx].Command) {
+				// Hand over the terminal so sudo/xi/editors work properly
+				c := exec.Command("bash", "-c", m.steps[idx].Command)
 				return m, tea.ExecProcess(c, func(err error) tea.Msg {
-					return execFinishedMsg{err: err}
+					return execFinishedMsg{idx: idx, err: err}
 				})
-			} else {
-				// Nicht-interaktive Befehle im Hintergrund mit Live-Log-Stream ausführen
-				m.running = true
-				m.outputLog = ""
-				m.message = "Running..."
-				m.activeChan = make(chan tea.Msg, 256)
-				go runCommandAndStream(cmdStr, m.activeChan)
-				return m, waitForData(m.activeChan)
+			}
+			m.startBackground(idx)
+			m.message = "Running..."
+		case "R":
+			started, skipped := 0, 0
+			for i := range m.steps {
+				if !m.steps[i].Marked || m.steps[i].Running {
+					continue
+				}
+				if isInteractive(m.steps[i].Command) {
+					skipped++
+					continue
+				}
+				m.steps[i].Marked = false
+				m.startBackground(i)
+				started++
+			}
+			switch {
+			case started == 0 && skipped == 0:
+				m.message = "No tasks marked (use [m] to mark)"
+			case skipped > 0:
+				m.message = fmt.Sprintf("Started %d task(s) in parallel, skipped %d interactive (run with [r])", started, skipped)
+			default:
+				m.message = fmt.Sprintf("Started %d task(s) in parallel", started)
 			}
 		}
-
-	case outputLineMsg:
-		m.outputLog += string(msg)
-		lines := strings.Split(m.outputLog, "\n")
-		if len(lines) > 12 {
-			m.outputLog = strings.Join(lines[len(lines)-12:], "\n")
-		}
-		return m, waitForData(m.activeChan)
-
-	case execFinishedMsg:
-		m.running = false
-		if msg.err != nil {
-			m.message = fmt.Sprintf("Execution Error: %v", msg.err)
-		} else {
-			m.message = "Command executed successfully!"
-			m.steps[m.cursor].Done = true
-			if err := saveProgress(m.pkgName, m.steps); err != nil {
-				m.message = fmt.Sprintf("Command succeeded, but progress could not be saved: %v", err)
-			}
-
-			// Template-Version nach Änderungen automatisch aktualisieren
-			m.currentVersion = parseTemplateVersion(m.config, m.pkgName)
-		}
-		return m, nil
 	}
 	return m, nil
 }
@@ -496,8 +553,18 @@ func (m model) View() string {
 			cursor = cursorStyle.Render("> ")
 		}
 
+		mark := " "
+		if step.Marked {
+			mark = cursorStyle.Render("*")
+		}
+
 		box := "[ ]"
-		if step.Done {
+		switch {
+		case step.Running:
+			box = "[~]"
+		case step.Failed:
+			box = "[!]"
+		case step.Done:
 			box = "[x]"
 		}
 
@@ -508,7 +575,7 @@ func (m model) View() string {
 			titleStr = normalStyle.Render(titleStr)
 		}
 
-		sb.WriteString(fmt.Sprintf("%s%s %s\n", cursor, box, titleStr))
+		sb.WriteString(fmt.Sprintf("%s%s%s %s\n", cursor, mark, box, titleStr))
 	}
 
 	sb.WriteString("\n")
@@ -517,11 +584,12 @@ func (m model) View() string {
 	sb.WriteString(styledCmdBox)
 	sb.WriteString("\n\n")
 
-	logDisplay := m.outputLog
+	logDisplay := m.logs[m.cursor]
 	if logDisplay == "" {
 		logDisplay = "(No output yet / ready)"
 	}
-	styledOutputBox := outputBoxStyle.Width(boxWidth).Render(fmt.Sprintf("Live Output:\n%s", logDisplay))
+	styledOutputBox := outputBoxStyle.Width(boxWidth).Render(
+		fmt.Sprintf("Live Output (%s):\n%s", m.steps[m.cursor].Title, logDisplay))
 	sb.WriteString(styledOutputBox)
 	sb.WriteString("\n\n")
 
@@ -533,7 +601,7 @@ func (m model) View() string {
 	sb.WriteString(styledStatusBox)
 	sb.WriteString("\n\n")
 
-	sb.WriteString(helpStyle.Render("[↑/↓] Navigate  [Space/Enter] Toggle  [r] Run  [c] Clear package  [C] Clear all  [q] Quit"))
+	sb.WriteString(helpStyle.Render("[↑/↓] Navigate  [Space/Enter] Toggle  [m] Mark  [M] Unmark all  [r] Run  [R] Run marked (parallel)  [c] Clear package  [C] Clear all  [q] Quit"))
 
 	return sb.String()
 }
