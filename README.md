@@ -13,7 +13,7 @@ A simple terminal UI (TUI) written in Go to guide you step-by-step through contr
 
 ## Roadmap
 
-- **Find better name:** Find a better name. _void-package-update-helper_ is to bad and too long.
+- **Find better name:** Find a better name. _ts-update-wizard_ is to bad and too long.
 - **Mark multiple tasks:** Mark multiple tasks to start them async/parallel. 
 
 ## Requirements
@@ -24,8 +24,8 @@ A simple terminal UI (TUI) written in Go to guide you step-by-step through contr
 
 1. Clone this repository:
 ```bash
-git clone git@github.com:ts-void/void-package-update-helper.git
-cd void-package-update-helper
+git clone git@github.com:ts-void/ts-update-wizard.git
+cd ts-update-wizard
 ```
 
 2. Run directly
@@ -35,8 +35,8 @@ go run main.go <package-name>
 
 3. (Optional) Build and install binary
 ```
-go build -o void-package-update-helper main.go
-./void-package-update-helper zsh-completions
+go build -o ts-update-wizard main.go
+./ts-update-wizard
 ```
 
 ## Controls
